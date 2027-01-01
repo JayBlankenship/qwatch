@@ -6,6 +6,8 @@ Watch a local coding agent in a full-screen terminal. Qwatch displays input and 
 
 The transcript follows the latest text at the bottom. `>` marks prompt lines and `<` marks generated lines. The header keeps both token rates visible. As new snapshots arrive, the current reply grows in place. Up to 32 previous exchanges remain in memory until you exit. The viewer does not write a transcript to disk.
 
+Up, Down, Page Up, Page Down, Home, and End move through earlier lines. The wheel does the same when the console reports it. End returns to the newest text. While the footer says SCROLLED, the lines on screen stay put and new text waits below them.
+
 Linux uses the POSIX terminal. Windows uses the Win32 console (virtual-terminal mode, raw input, viewport size). Both go through Blood's `terminal` host. A pipe is not a terminal, and Qwatch exits 1 there.
 
 ## Themes

@@ -184,29 +184,31 @@ priv fn update(mut feed: Feed, snap: str) {
     feed.current = next
 }
 
-// Fill upwards from the newest line. Wrap before adding terminal colours.
-priv fn block(mut out: str, bottom: u64, w: u64, text: str, incoming: bool, theme: Theme) -> u64 {
-    if bottom <= 3 || text.is_empty() { return bottom }
+// One content row, already coloured. The cursor address is added when the row is placed.
+priv fn push_rows(mut lines: Vec<str>, text: str, incoming: bool, w: u64, theme: Theme) {
+    if text.is_empty() { return }
     let rows = wrap(text, w - 2)
-    let count = std.num.min(rows.len(), bottom - 3)
     let marker = if incoming { "\x1b[${theme.pp}m> " } else { "\x1b[${theme.tg}m< " }
-    for i in 0..count {
-        let y = bottom - i
-        out.push("\x1b[${y};1H\x1b[${theme.base}m\x1b[K${marker}\x1b[${theme.base}m")
-        syntax(mut out, rows[rows.len() - 1 - i], theme)
+    for row in rows {
+        let line = "\x1b[${theme.base}m\x1b[K${marker}\x1b[${theme.base}m"
+        syntax(mut line, row, theme)
+        lines.push(line)
     }
-    bottom - count
 }
 
-priv fn exchange(mut out: str, bottom: u64, w: u64, item: Exchange, theme: Theme) -> u64 {
-    let y = block(mut out, bottom, w, item.answer, false, theme)
-    let top = block(mut out, y, w, item.prompt, true, theme)
-    if top <= 3 { return top }
-    bar(mut out, top, w, theme.quiet, "-- ${item.job}")
-    top - 1
+priv fn push_exchange(mut lines: Vec<str>, item: Exchange, w: u64, theme: Theme) {
+    let head = "-- ${item.job}"
+    let end = std.num.min(w, head.len())
+    let band = "\x1b[${theme.quiet}m\x1b[K"
+    band.push(head[0..end])
+    lines.push(band)
+    push_rows(mut lines, item.prompt, true, w, theme)
+    push_rows(mut lines, item.answer, false, w, theme)
 }
 
-priv fn paint(feed: Feed, w: u64, h: u64, stalled: bool, theme: Theme) -> str {
+// scroll is the line offset from the live bottom. 0 stays pinned to the newest lines.
+// basis is the line count from the previous frame, so a scrolled view does not chase the tail.
+priv fn paint(feed: Feed, w: u64, h: u64, stalled: bool, theme: Theme, mut scroll: u64, mut basis: u64) -> str {
     let out = ""
     if w < 24 || h < 7 { return "\x1b[H\x1b[JResize to 24x7" }
     if feed.current.title.is_empty() { return "\x1b[H\x1b[JWaiting for Qwen..." }
@@ -215,19 +217,38 @@ priv fn paint(feed: Feed, w: u64, h: u64, stalled: bool, theme: Theme) -> str {
     let tg = !stalled && feed.current.title.contains("GENERATING")
     meter(mut out, 2, w, "PP", feed.pp, counter(feed.current.incoming), pp, theme.pp, theme)
     meter(mut out, 3, w, "TG", feed.tg, counter(feed.current.outgoing), tg, theme.tg, theme)
-    let y = exchange(mut out, h - 1, w, feed.current, theme)
+    let lines: Vec<str> = []
     let n = feed.history.len()
     for i in 0..n {
-        if y <= 3 { break }
-        let index = (feed.cursor + n - 1 - i) % n
-        y = exchange(mut out, y, w, feed.history[index], theme)
+        let index = (feed.cursor + i) % n
+        push_exchange(mut lines, feed.history[index], w, theme)
     }
-    while y > 3 {
-        bar(mut out, y, w, theme.base, "")
-        y -= 1
+    push_exchange(mut lines, feed.current, w, theme)
+    let total = lines.len()
+    let visible = h - 4
+    if basis > 0 && scroll > 0 && scroll < 1000000 && total > basis {
+        let grew = total - basis
+        let room = 1000000 - scroll
+        if grew > room { scroll = 1000000 } else { scroll = scroll + grew }
     }
-    let label = if stalled { "NO UPDATE FOR 10s" } else { "LIVE" }
-    bar(mut out, h, w, theme.banner, "QWATCH  T border  S syntax  Q quit   $label   > input  < output")
+    let max_scroll = if total > visible { total - visible } else { 0 }
+    if scroll > max_scroll { scroll = max_scroll }
+    basis = total
+    let start = if total > visible { total - visible - scroll } else { 0 }
+    let shown = if total > visible { visible } else { total }
+    let pad = visible - shown
+    for i in 0..visible {
+        let y = 4 + i
+        if i < pad {
+            bar(mut out, y, w, theme.base, "")
+        } else {
+            out.push("\x1b[${y};1H")
+            out.push(lines[start + i - pad])
+            out.push("\x1b[0m")
+        }
+    }
+    let label = if scroll > 0 { "SCROLLED" } else { if stalled { "NO UPDATE FOR 10s" } else { "LIVE" } }
+    bar(mut out, h, w, theme.banner, "QWATCH  $label  Up scroll  End live  T border  S syntax  Q quit")
     out
 }
 
@@ -235,7 +256,8 @@ priv fn paint(feed: Feed, w: u64, h: u64, stalled: bool, theme: Theme) -> str {
 /// through pkg/terminal: Win32 console modes on Windows, termios on Linux.
 priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let path = std.sys.Env.var_non_empty("QWATCH_FILE") ?? "tokens.live"
-    let opts = terminal.HostOptions { mouse: false, kitty: false, probes: false, inline: 0 }
+    // Wheel reports arrive only after the host asks for SGR mouse tracking.
+    let opts = terminal.HostOptions { mouse: true, kitty: false, probes: false, inline: 0 }
     let host = terminal.Host.open_options(opts)
     if !host.is_tty() || host.status() != 0 {
         let _ = host.close()
@@ -258,6 +280,9 @@ priv fn watch(mut host: terminal.Host, path: str) -> u8 needs { std.sys.Env, std
     let idle: u64 = 0
     let width: u64 = 0
     let height: u64 = 0
+    let scroll: u64 = 0
+    let basis: u64 = 0
+    let dirty = false
     loop {
         let ws = host.size()
         let cols = ws.ws_col.to_u64()
@@ -267,7 +292,8 @@ priv fn watch(mut host: terminal.Host, path: str) -> u8 needs { std.sys.Env, std
             idle = 0
             update(mut feed, clean(snap))
         }
-        let redraw = idle == 0 || idle == 40 || cols != width || rows != height
+        let redraw = idle == 0 || idle == 40 || cols != width || rows != height || dirty
+        dirty = false
         width = cols
         height = rows
         let animate = border && width >= 54 && height >= 12 && !feed.current.title.is_empty()
@@ -275,7 +301,7 @@ priv fn watch(mut host: terminal.Host, path: str) -> u8 needs { std.sys.Env, std
         let frame = ""
         let fresh = redraw || animate
         if fresh {
-            frame = paint(feed, width, height, idle >= 40, palette(border, warm))
+            frame = paint(feed, width, height, idle >= 40, palette(border, warm), mut scroll, mut basis)
             if redraw { last = snap.clone() }
         }
         if animate {
@@ -287,22 +313,100 @@ priv fn watch(mut host: terminal.Host, path: str) -> u8 needs { std.sys.Env, std
         let n = host.read(now + 250_000_000, mut buf)
         if host.last_read_was_report() { width = 0 }
         if n < 0 { return if host.status() != 0 { 1 } else { 0 } }
-        if n > 0 {
-            let count = n.to_u64()
-            for i in 0..count {
-                let c = buf[i]
-                if c == 116 || c == 84 {
-                    border = !border
-                    width = 0
-                }
-                if c == 115 || c == 83 {
-                    warm = !warm
-                    width = 0
-                }
-                if c == 3 || c == 113 || c == 81 { return 0 }
-            }
+        if n > 0 && !host.last_read_was_report() {
+            let page = if height > 4 { height - 4 } else { 1 }
+            if steer(buf, std.num.min(n.to_u64(), 256), mut border, mut warm, mut scroll, mut dirty, page) { return 0 }
         }
     }
+}
+
+// Cap so a held key cannot wrap the offset. paint clamps this to the real top.
+priv fn climb(mut scroll: u64, by: u64, mut dirty: bool) {
+    if by == 0 || scroll >= 1000000 { return }
+    let room = 1000000 - scroll
+    if by > room { scroll = 1000000 } else { scroll = scroll + by }
+    dirty = true
+}
+
+priv fn fall(mut scroll: u64, by: u64, mut dirty: bool) {
+    if scroll == 0 || by == 0 { return }
+    if scroll > by { scroll = scroll - by } else { scroll = 0 }
+    dirty = true
+}
+
+// Raw VT from one read. Letters inside a CSI sequence are not theme keys.
+// Returns true when the session should end.
+priv fn steer(buf: [u8; 256], count: u64, mut border: bool, mut warm: bool, mut scroll: u64, mut dirty: bool, page: u64) -> bool {
+    let i: u64 = 0
+    while i < count {
+        let c = buf[i]
+        i += 1
+        if c == 27 {
+            if i >= count { break }
+            let kind = buf[i]
+            if kind == 91 || kind == 79 {
+                i += 1
+                let mouse = false
+                if kind == 91 && i < count && buf[i] == 60 {
+                    mouse = true
+                    i += 1
+                }
+                let num: u64 = 0
+                let first: u64 = 0
+                let in_num = false
+                let got = false
+                while i < count {
+                    let b = buf[i]
+                    i += 1
+                    if b >= 48 && b <= 57 {
+                        if num < 100000 { num = num * 10 + b.to_u64() - 48 }
+                        in_num = true
+                    } else if b == 59 {
+                        if !got {
+                            first = if in_num { num } else { 0 }
+                            got = true
+                        }
+                        num = 0
+                        in_num = false
+                    } else if b >= 64 && b <= 126 {
+                        if !got { first = if in_num { num } else { 0 } }
+                        if mouse {
+                            if b == 77 && first == 64 { climb(mut scroll, 3, mut dirty) }
+                            if b == 77 && first == 65 { fall(mut scroll, 3, mut dirty) }
+                        } else if b == 65 {
+                            climb(mut scroll, 1, mut dirty)
+                        } else if b == 66 {
+                            fall(mut scroll, 1, mut dirty)
+                        } else if b == 72 || (b == 126 && (first == 1 || first == 7)) {
+                            scroll = 1000000
+                            dirty = true
+                        } else if b == 70 || (b == 126 && (first == 4 || first == 8)) {
+                            if scroll != 0 {
+                                scroll = 0
+                                dirty = true
+                            }
+                        } else if b == 126 && first == 5 {
+                            climb(mut scroll, page, mut dirty)
+                        } else if b == 126 && first == 6 {
+                            fall(mut scroll, page, mut dirty)
+                        }
+                        break
+                    } else {
+                        break
+                    }
+                }
+            }
+        } else if c == 3 || c == 113 || c == 81 {
+            return true
+        } else if c == 116 || c == 84 {
+            border = !border
+            dirty = true
+        } else if c == 115 || c == 83 {
+            warm = !warm
+            dirty = true
+        }
+    }
+    false
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.os.ExitCleanup } {
