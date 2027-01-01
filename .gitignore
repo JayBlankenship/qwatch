@@ -3,5 +3,6 @@
 !/LICENSE
 !/README.md
 !/package.blood
+!/package.lock
 !/src/
 !/src/*.blood

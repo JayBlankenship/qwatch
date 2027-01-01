@@ -1,1 +1,8 @@
-Package { name: "qwatch", src: "src", entry: "qwatch.main", ffi: Ffi {} }
+Package {
+    name: "qwatch",
+    src: "src",
+    entry: "qwatch.main",
+    toolchain: "0.0.29",
+    ffi: Ffi {},
+    deps: [Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }],
+}

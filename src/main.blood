@@ -62,45 +62,57 @@ priv fn paint(snap: str, w: u64, h: u64, stalled: bool) -> str {
     out
 }
 
-priv fn run() -> u8 needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
+priv fn quit_key(c: u8) -> bool { c == 3 || c == 113 || c == 81 }
+
+/// Full-screen session. POSIX termios entry is ENOSYS on Windows, so both hosts go
+/// through pkg/terminal: Win32 console modes on Windows, termios on Linux.
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let path = std.sys.Env.var_non_empty("QWATCH_FILE") ?? "tokens.live"
-    let poll = std.sys.Poll.open()?
-    defer { std.sys.Poll.close(mut poll) ?? () }
-    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-    if std.os.term_exit_enter_raw(0, 1) != 0 { return 1 }
-    defer { let _ = std.os.term_exit_finish_for(1, 1) }
-    if std.os.term_exit_step_for(1, 1, b"\x1b[?1049h\x1b[?25l", b"\x1b[0m\x1b[?25h\x1b[?1049l") != 0 { return 1 }
-    let events: Vec<std.sys.PollEvent> = []
-    let input = std.bytes.Bytes.new()
+    let opts = terminal.HostOptions { mouse: false, kitty: false, probes: false, inline: 0 }
+    let host = terminal.Host.open_options(opts)
+    if !host.is_tty() || host.status() != 0 {
+        let _ = host.close()
+        return 1
+    }
+    let code = watch(mut host, path)
+    let closed = host.close()
+    if code != 0 { return code }
+    if closed != 0 { 1 } else { 0 }
+}
+
+priv fn watch(mut host: terminal.Host, path: str) -> u8 needs { std.sys.Fs, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let buf: [u8; 256] = [0; 256]
     let last = ""
     let idle: u64 = 0
     let width: u64 = 0
     let height: u64 = 0
     loop {
-        let fd = std.os.from_raw(1)
-        let size = try std.sys.Tty.winsize(fd)
-        let _ = std.os.into_raw(move fd)
-        let ws = size?
+        let ws = host.size()
+        let cols = ws.ws_col.to_u64()
+        let rows = ws.ws_row.to_u64()
         let snap = clean(read(path))
         if last == snap { idle += 1 } else { idle = 0 }
-        if idle == 0 || idle == 40 || ws.cols.to_u64() != width || ws.rows.to_u64() != height {
-            width = ws.cols.to_u64()
-            height = ws.rows.to_u64()
-            std.sys.Stdio.write_out(paint(snap,width,height,idle >= 40))?
+        if idle == 0 || idle == 40 || cols != width || rows != height {
+            width = cols
+            height = rows
+            if !host.write(paint(snap, width, height, idle >= 40)) { return 1 }
             last = snap.clone()
         }
-        if std.sys.Poll.wait(mut poll, mut events, .Some(250000000))? > 0 {
-            input.clear()
-            if std.sys.Stdio.read_in_max(mut input, 1024)? == 0 { return 0 }
-            for c in input.view_of() {
-                if c == 3 || c == 113 || c == 81 { return 0 }
+        let now = std.perf.now_ns()
+        let n = host.read(now + 250_000_000, mut buf)
+        if host.last_read_was_report() { width = 0 }
+        if n < 0 { return if host.status() != 0 { 1 } else { 0 } }
+        if n > 0 {
+            let count = n.to_u64()
+            for i in 0..count {
+                if quit_key(buf[i]) { return 0 }
             }
         }
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
-    run() catch { std.sys.IoError { .. } => return 1 }
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.os.ExitCleanup } {
+    provide { terminal.HostSys } { run() }
 }
 
 // Snapshots are untrusted. Only the renderer may emit terminal controls.
