@@ -1,8 +1,25 @@
 # qwatch
 
+**Written in Blood.**
+
 Watch a local coding agent in a full-screen terminal. Qwatch displays input and output token counts and rates, follows the newest output, and highlights Blood and TypeScript keywords, strings, numbers, calls and line comments. Press **Q** or **Ctrl+C** to exit.
 
+The transcript follows the latest text at the bottom. `>` marks prompt lines and `<` marks generated lines. The header keeps both token rates visible. As new snapshots arrive, the current reply grows in place. Up to 32 previous exchanges remain in memory until you exit. The viewer does not write a transcript to disk.
+
 Linux uses the POSIX terminal. Windows uses the Win32 console (virtual-terminal mode, raw input, viewport size). Both go through Blood's `terminal` host. A pipe is not a terminal, and Qwatch exits 1 there.
+
+## Themes
+
+Qwatch starts with a **Blood border and Classic syntax**. Change either one while the transcript keeps rolling.
+
+| Key | Changes | Startup setting |
+| --- | --- | --- |
+| **T** | Border, background, direction markers, meters and animated drips | `QWATCH_BORDER=blood` or `classic` |
+| **S** | Syntax colours and ordinary text | `QWATCH_SYNTAX=classic` or `blood` |
+
+Key presses affect the current session. `QWATCH_THEME` still sets both palettes together. The individual settings take precedence. The Blood border uses true colour and animates three pixel drips at the right edge. The transcript runs to that edge, and the drips are painted over the text. They use the existing 250 ms refresh timer and hide below 54 columns or 12 rows.
+
+PP (prompt processing) lights up amber during PREFILL. TG (token generation) lights up scarlet during GENERATING. Classic uses cyan and green. An asterisk marks the active phase. Each rate stays visible until the next measurement.
 
 ## Build and run
 

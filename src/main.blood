@@ -1,4 +1,3 @@
-
 namespace qwatch
 
 
@@ -23,46 +22,214 @@ priv fn wrap(text: str, width: u64) -> Vec<str> {
     rows
 }
 
-priv fn bar(mut out: str, y: u64, w: u64, style: str, text: str) {
-    let end = std.num.min(w, text.len())
-    out.push("\x1b[${y};1H\x1b[${style}m\x1b[K")
-    if style == "0" { syntax(mut out, text[0..end]) } else { out.push(text[0..end]) }
+// Classic uses the terminal palette. Blood uses true colour.
+priv struct Theme {
+    priv base: str = "0"
+    priv banner: str = "1;97;44"
+    priv quiet: str = "37"
+    priv pp: str = "1;96"
+    priv tg: str = "1;92"
+    priv comment: str = "90"
+    priv literal: str = "92"
+    priv number: str = "93"
+    priv call: str = "94"
+    priv keyword: str = "1;95"
+    priv kind: str = "96"
+}
+
+priv fn palette(border: bool, warm: bool) -> Theme {
+    let theme = Theme {}
+    if border {
+        theme.base = "0;48;2;20;9;15"
+        theme.banner = "0;1;48;2;145;9;36;38;2;255;243;231"
+        theme.quiet = "0;48;2;20;9;15;38;2;184;148;154"
+        theme.pp = "0;1;48;2;20;9;15;38;2;255;184;100"
+        theme.tg = "0;1;48;2;20;9;15;38;2;255;71;93"
+    }
+    if warm {
+        theme.base.push(";38;2;255;228;220")
+        theme.comment = "38;2;186;134;148"
+        theme.literal = "38;2;255;185;134"
+        theme.number = "38;2;255;216;141"
+        theme.call = "38;2;255;156;201"
+        theme.keyword = "1;38;2;255;81;105"
+        theme.kind = "38;2;214;174;250"
+    }
+    theme
+}
+
+// Fixed sprite and three independent lanes. Never scan the terminal for drops.
+priv fn drip(mut out: str, x: u64, h: u64, tick: u64, offset: u64, period: u64, fresh: bool) {
+    let origin = if period == 16 { 6 } else { 7 }
+    let travel = h - origin
+    let cycle = travel + period
+    let t = (tick + offset) % cycle
+    // A fresh frame already restored the text. Blanking here would cut a hole in it.
+    if !fresh {
+        let old = (t + cycle - 1) % cycle
+        if old < travel {
+            let y = origin + old
+            out.push("\x1b[${y};${x}H\x1b[0;48;2;20;9;15m  ")
+        }
+    }
+    if t < travel {
+        let y = origin + t
+        out.push("\x1b[${y};${x}H\x1b[0;48;2;20;9;15;38;2;242;37;64m█\x1b[38;2;148;9;33m▄")
+    }
+}
+
+priv fn edge(mut out: str, w: u64, h: u64, tick: u64, redraw: bool, fresh: bool) {
+    let x = w - 9
+    if redraw || fresh {
+        let art: Vec<str> = ["██████████", "▀██▀██████", " ██ ▀█▀███", " ▀▀  █  ██", "     ▀  ▀▀"]
+        for i in 0..5 {
+            let y = i + 2
+            let ink = if i == 0 { "145;9;36" } else { "185;13;41" }
+            out.push("\x1b[${y};${x}H\x1b[0;48;2;20;9;15;38;2;${ink}m")
+            out.push(art[i])
+        }
+    }
+    drip(mut out, x + 1, h, tick, 0, 16, fresh)
+    drip(mut out, x + 5, h, tick, 9, 23, fresh)
+    drip(mut out, x + 8, h, tick, 5, 8, fresh)
     out.push("\x1b[0m")
 }
 
-priv fn paint(snap: str, w: u64, h: u64, stalled: bool) -> str {
-    let out = ""
-    if w < 24 || h < 7 { return "\x1b[H\x1b[JResize to 24x7" }
-    let sections = snap.split("\n\nOUTPUT\n")
-    if sections.len() < 2 { return "\x1b[H\x1b[JWaiting for Qwen..." }
-    let top = sections[0].split("\n\nINPUT\n")
-    if top.len() < 2 { return "\x1b[H\x1b[JWaiting for Qwen..." }
-    let head = top[0].split("\n\n")
-    if head.len() < 2 { return "" }
-    let rates = head[1].split("\n")
-    if rates.len() < 2 { return "" }
-    let left = wrap(top[1], w)
-    let right = wrap(sections[1], w)
-    let a = std.num.min(left.len(), (h - 4) / 3)
-    let b = h - 4 - a
-    bar(mut out, 1, w, "1;97;44", head[0])
-    bar(mut out, 2, w, "1;30;46", rates[0])
-    let first = left.len() - a
-    for i in 0..a {
-        bar(mut out, 3+i, w, "0", left[first+i])
-    }
-    bar(mut out, 3+a, w, "1;30;42", rates[1])
-    let start = if right.len() > b { right.len() - b } else { 0 }
-    for i in 0..b {
-        let line = if start+i < right.len() { right[start+i].clone() } else { "" }
-        bar(mut out, 4+a+i, w, "0", line)
-    }
-    let label = if stalled { "NO UPDATE FOR 10s" } else { "LIVE" }
-    bar(mut out, h, w, "1;97;44", "QWATCH   $label    Q / Ctrl+C to exit")
-    out
+priv fn bar(mut out: str, y: u64, w: u64, style: str, text: str) {
+    let end = std.num.min(w, text.len())
+    out.push("\x1b[${y};1H\x1b[${style}m\x1b[K")
+    out.push(text[0..end])
+    out.push("\x1b[0m")
 }
 
-priv fn quit_key(c: u8) -> bool { c == 3 || c == 113 || c == 81 }
+priv struct Exchange {
+    priv job: str = ""
+    priv prompt: str = ""
+    priv answer: str = ""
+    priv title: str = ""
+    priv incoming: str = ""
+    priv outgoing: str = ""
+}
+
+priv struct Feed {
+    priv current: Exchange = Exchange {}
+    priv history: Vec<Exchange> = []
+    priv cursor: u64 = 0
+    priv pp: str = "--"
+    priv tg: str = "--"
+}
+
+// A producer may report speeds only on the final frame of each request.
+priv fn speed(line: str, previous: str) -> str {
+    let before = ""
+    for part in line.split(" ") {
+        if part == "tok/s" && !before.is_empty() && digit(before.byte(0)) {
+            return before
+        }
+        if !part.is_empty() { before = part.clone() }
+    }
+    previous.clone()
+}
+
+priv fn counter(line: str) -> str {
+    let before = ""
+    let count = ""
+    for part in line.split(" ") {
+        if part == "tokens" { count = "$before tokens" }
+        if part == "chars" && count.is_empty() { count = "$before chars" }
+        if !part.is_empty() { before = part.clone() }
+    }
+    count
+}
+
+priv fn meter(mut out: str, row: u64, w: u64, label: str, value: str, count: str, active: bool, color: str, theme: Theme) {
+    let style = if active { color.clone() } else { theme.quiet.clone() }
+    let mark = if active { "*" } else { " " }
+    let text = "$mark $label   $value tok/s    $count"
+    let end = std.num.min(w, text.len())
+    out.push("\x1b[${row};1H\x1b[${style}m")
+    out.push(text[0..end])
+    if end < w { out.push("\x1b[K") }
+    out.push("\x1b[0m")
+}
+
+// A snapshot contains the entire answer so far. Only archive it on a new turn.
+priv fn update(mut feed: Feed, snap: str) {
+    let sections = snap.split("\n\nOUTPUT\n")
+    if sections.len() < 2 { return }
+    let top = sections[0].split("\n\nINPUT\n")
+    if top.len() < 2 { return }
+    let head = top[0].split("\n\n")
+    if head.len() < 2 { return }
+    let rates = head[1].split("\n")
+    if rates.len() < 2 { return }
+    feed.pp = speed(rates[0], feed.pp)
+    feed.tg = speed(rates[1], feed.tg)
+    let job = ""
+    for part in head[0].split(" ") {
+        if !part.is_empty() { job = part.clone() }
+    }
+    let next = Exchange {
+        job, title: head[0].clone(), prompt: top[1].clone(), answer: sections[1].clone(),
+        incoming: rates[0].clone(), outgoing: rates[1].clone()
+    }
+    if !feed.current.title.is_empty() && (next.job != feed.current.job || next.prompt != feed.current.prompt || !next.answer.starts_with(feed.current.answer)) {
+        if feed.history.len() < 32 {
+            feed.history.push(feed.current.clone())
+        } else {
+            feed.history[feed.cursor] = feed.current.clone()
+        }
+        feed.cursor = (feed.cursor + 1) % 32
+    }
+    feed.current = next
+}
+
+// Fill upwards from the newest line. Wrap before adding terminal colours.
+priv fn block(mut out: str, bottom: u64, w: u64, text: str, incoming: bool, theme: Theme) -> u64 {
+    if bottom <= 3 || text.is_empty() { return bottom }
+    let rows = wrap(text, w - 2)
+    let count = std.num.min(rows.len(), bottom - 3)
+    let marker = if incoming { "\x1b[${theme.pp}m> " } else { "\x1b[${theme.tg}m< " }
+    for i in 0..count {
+        let y = bottom - i
+        out.push("\x1b[${y};1H\x1b[${theme.base}m\x1b[K${marker}\x1b[${theme.base}m")
+        syntax(mut out, rows[rows.len() - 1 - i], theme)
+    }
+    bottom - count
+}
+
+priv fn exchange(mut out: str, bottom: u64, w: u64, item: Exchange, theme: Theme) -> u64 {
+    let y = block(mut out, bottom, w, item.answer, false, theme)
+    let top = block(mut out, y, w, item.prompt, true, theme)
+    if top <= 3 { return top }
+    bar(mut out, top, w, theme.quiet, "-- ${item.job}")
+    top - 1
+}
+
+priv fn paint(feed: Feed, w: u64, h: u64, stalled: bool, theme: Theme) -> str {
+    let out = ""
+    if w < 24 || h < 7 { return "\x1b[H\x1b[JResize to 24x7" }
+    if feed.current.title.is_empty() { return "\x1b[H\x1b[JWaiting for Qwen..." }
+    bar(mut out, 1, w, theme.banner, feed.current.title)
+    let pp = !stalled && feed.current.title.contains("PREFILL")
+    let tg = !stalled && feed.current.title.contains("GENERATING")
+    meter(mut out, 2, w, "PP", feed.pp, counter(feed.current.incoming), pp, theme.pp, theme)
+    meter(mut out, 3, w, "TG", feed.tg, counter(feed.current.outgoing), tg, theme.tg, theme)
+    let y = exchange(mut out, h - 1, w, feed.current, theme)
+    let n = feed.history.len()
+    for i in 0..n {
+        if y <= 3 { break }
+        let index = (feed.cursor + n - 1 - i) % n
+        y = exchange(mut out, y, w, feed.history[index], theme)
+    }
+    while y > 3 {
+        bar(mut out, y, w, theme.base, "")
+        y -= 1
+    }
+    let label = if stalled { "NO UPDATE FOR 10s" } else { "LIVE" }
+    bar(mut out, h, w, theme.banner, "QWATCH  T border  S syntax  Q quit   $label   > input  < output")
+    out
+}
 
 /// Full-screen session. POSIX termios entry is ENOSYS on Windows, so both hosts go
 /// through pkg/terminal: Win32 console modes on Windows, termios on Linux.
@@ -80,8 +247,13 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, terminal.HostSys, std.os.Li
     if closed != 0 { 1 } else { 0 }
 }
 
-priv fn watch(mut host: terminal.Host, path: str) -> u8 needs { std.sys.Fs, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn watch(mut host: terminal.Host, path: str) -> u8 needs { std.sys.Env, std.sys.Fs, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let buf: [u8; 256] = [0; 256]
+    let feed = Feed {}
+    let preset = std.sys.Env.var_non_empty("QWATCH_THEME") ?? ""
+    let border = (std.sys.Env.var_non_empty("QWATCH_BORDER") ?? preset.clone()) != "classic"
+    let warm = (std.sys.Env.var_non_empty("QWATCH_SYNTAX") ?? preset.clone()) == "blood"
+    let tick: u64 = 0
     let last = ""
     let idle: u64 = 0
     let width: u64 = 0
@@ -90,14 +262,27 @@ priv fn watch(mut host: terminal.Host, path: str) -> u8 needs { std.sys.Fs, term
         let ws = host.size()
         let cols = ws.ws_col.to_u64()
         let rows = ws.ws_row.to_u64()
-        let snap = clean(read(path))
-        if last == snap { idle += 1 } else { idle = 0 }
-        if idle == 0 || idle == 40 || cols != width || rows != height {
-            width = cols
-            height = rows
-            if !host.write(paint(snap, width, height, idle >= 40)) { return 1 }
-            last = snap.clone()
+        let snap = read(path)
+        if last == snap { idle += 1 } else {
+            idle = 0
+            update(mut feed, clean(snap))
         }
+        let redraw = idle == 0 || idle == 40 || cols != width || rows != height
+        width = cols
+        height = rows
+        let animate = border && width >= 54 && height >= 12 && !feed.current.title.is_empty()
+        // The transcript fills the console. The drips are drawn afterwards, over the text.
+        let frame = ""
+        let fresh = redraw || animate
+        if fresh {
+            frame = paint(feed, width, height, idle >= 40, palette(border, warm))
+            if redraw { last = snap.clone() }
+        }
+        if animate {
+            edge(mut frame, width, height, tick, redraw, fresh)
+            tick += 1
+        }
+        if !frame.is_empty() && !host.write(frame) { return 1 }
         let now = std.perf.now_ns()
         let n = host.read(now + 250_000_000, mut buf)
         if host.last_read_was_report() { width = 0 }
@@ -105,7 +290,16 @@ priv fn watch(mut host: terminal.Host, path: str) -> u8 needs { std.sys.Fs, term
         if n > 0 {
             let count = n.to_u64()
             for i in 0..count {
-                if quit_key(buf[i]) { return 0 }
+                let c = buf[i]
+                if c == 116 || c == 84 {
+                    border = !border
+                    width = 0
+                }
+                if c == 115 || c == 83 {
+                    warm = !warm
+                    width = 0
+                }
+                if c == 3 || c == 113 || c == 81 { return 0 }
             }
         }
     }
@@ -136,7 +330,7 @@ priv fn letter(c: u8) -> bool {
     c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
 }
 
-priv fn syntax(mut out: str, text: str) {
+priv fn syntax(mut out: str, text: str, theme: Theme) {
     let i: u64 = 0
     let n = text.len()
     while i < n {
@@ -145,10 +339,10 @@ priv fn syntax(mut out: str, text: str) {
         i += 1
         let style = ""
         if c == 47 && i < n && text.byte(i) == 47 {
-            style = "90"
+            style = theme.comment.clone()
             i = n
         } else if c == 34 || c == 39 || c == 96 {
-            style = "92"
+            style = theme.literal.clone()
             while i < n {
                 let next = text.byte(i)
                 i += 1
@@ -156,32 +350,32 @@ priv fn syntax(mut out: str, text: str) {
                 if next == 92 && i < n { i += 1 }
             }
         } else if digit(c) {
-            style = "93"
+            style = theme.number.clone()
             while i < n && (digit(text.byte(i)) || text.byte(i) == 46) { i += 1 }
         } else if letter(c) {
             while i < n && (letter(text.byte(i)) || digit(text.byte(i))) { i += 1 }
-            style = tint(text[start..i])
-            if style == "" && i < n && text.byte(i) == 40 { style = "94" }
+            style = tint(text[start..i], theme)
+            if style == "" && i < n && text.byte(i) == 40 { style = theme.call.clone() }
         }
         if style != "" { out.push("\x1b[${style}m") }
         out.push(text[start..i])
-        if style != "" { out.push("\x1b[0m") }
+        if style != "" { out.push("\x1b[${theme.base}m") }
     }
 }
 
-priv fn tint(word: str) -> str {
-    if word == "pub" || word == "fn" { return "1;95" }
-    if word == "let" || word == "mut" || word == "const" || word == "static" { return "1;95" }
-    if word == "struct" || word == "enum" || word == "trait" || word == "impl" || word == "type" { return "1;95" }
-    if word == "interface" || word == "class" || word == "extends" || word == "implements" || word == "namespace" { return "1;95" }
-    if word == "if" || word == "else" || word == "while" || word == "for" || word == "loop" || word == "match" { return "1;95" }
-    if word == "return" || word == "break" || word == "continue" || word == "yield" || word == "await" || word == "async" { return "1;95" }
-    if word == "import" || word == "export" || word == "from" || word == "as" || word == "use" || word == "mod" { return "1;95" }
-    if word == "new" || word == "delete" || word == "typeof" || word == "instanceof" || word == "in" || word == "of" { return "1;95" }
-    if word == "try" || word == "catch" || word == "finally" || word == "throw" || word == "switch" || word == "case" { return "1;95" }
-    if word == "default" || word == "do" || word == "goto" || word == "defer" || word == "priv" || word == "needs" { return "1;95" }
-    if word == "int" || word == "i32" || word == "i64" || word == "u32" || word == "u64" || word == "f32" || word == "f64" { return "96" }
-    if word == "str" || word == "string" || word == "bool" || word == "boolean" || word == "number" || word == "u8" || word == "Vec" { return "96" }
-    if word == "true" || word == "false" || word == "null" || word == "undefined" { return "93" }
+priv fn tint(word: str, theme: Theme) -> str {
+    if word == "pub" || word == "fn" { return theme.keyword.clone() }
+    if word == "let" || word == "mut" || word == "const" || word == "static" { return theme.keyword.clone() }
+    if word == "struct" || word == "enum" || word == "trait" || word == "impl" || word == "type" { return theme.keyword.clone() }
+    if word == "interface" || word == "class" || word == "extends" || word == "implements" || word == "namespace" { return theme.keyword.clone() }
+    if word == "if" || word == "else" || word == "while" || word == "for" || word == "loop" || word == "match" { return theme.keyword.clone() }
+    if word == "return" || word == "break" || word == "continue" || word == "yield" || word == "await" || word == "async" { return theme.keyword.clone() }
+    if word == "import" || word == "export" || word == "from" || word == "as" || word == "use" || word == "mod" { return theme.keyword.clone() }
+    if word == "new" || word == "delete" || word == "typeof" || word == "instanceof" || word == "in" || word == "of" { return theme.keyword.clone() }
+    if word == "try" || word == "catch" || word == "finally" || word == "throw" || word == "switch" || word == "case" { return theme.keyword.clone() }
+    if word == "default" || word == "do" || word == "goto" || word == "defer" || word == "priv" || word == "needs" { return theme.keyword.clone() }
+    if word == "int" || word == "i32" || word == "i64" || word == "u32" || word == "u64" || word == "f32" || word == "f64" { return theme.kind.clone() }
+    if word == "str" || word == "string" || word == "bool" || word == "boolean" || word == "number" || word == "u8" || word == "Vec" { return theme.kind.clone() }
+    if word == "true" || word == "false" || word == "null" || word == "undefined" { return theme.number.clone() }
     ""
 }
