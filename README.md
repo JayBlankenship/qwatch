@@ -19,7 +19,7 @@ Qwatch starts with a **Blood border and Classic syntax**. Change either one whil
 | **T** | Border, background, direction markers, meters and animated drips | `QWATCH_BORDER=blood` or `classic` |
 | **S** | Syntax colours and ordinary text | `QWATCH_SYNTAX=classic` or `blood` |
 
-Key presses affect the current session. `QWATCH_THEME` still sets both palettes together. The individual settings take precedence. The Blood border uses true colour and animates three pixel drips at the right edge. The transcript runs to that edge, and the drips are painted over the text. They use the existing 250 ms refresh timer and hide below 54 columns or 12 rows.
+Key presses affect the current session. `QWATCH_THEME` still sets both palettes together. The individual settings take precedence. The Blood border uses true colour and animates three pixel drips at the right edge. Under that border, classic syntax is the Z13 Breeze palette in true colour: white text, gray comments, mint strings, gold numbers, sky calls, purple keywords, and teal types. The transcript runs to that edge, and the drips are painted over the text. They use the existing 250 ms refresh timer and hide below 54 columns or 12 rows.
 
 PP (prompt processing) lights up amber during PREFILL. TG (token generation) lights up scarlet during GENERATING. Classic uses cyan and green. An asterisk marks the active phase. Each rate stays visible until the next measurement.
 
