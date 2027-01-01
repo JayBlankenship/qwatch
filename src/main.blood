@@ -101,8 +101,41 @@ priv fn edge(mut out: str, w: u64, h: u64, tick: u64, redraw: bool, fresh: bool)
     }
     drip(mut out, x + 1, h, tick, 0, 16, fresh)
     drip(mut out, x + 5, h, tick, 9, 23, fresh)
-    drip(mut out, x + 8, h, tick, 5, 8, fresh)
+    // The outer lane sometimes runs as a rivulet down the terminal edge.
+    if !slide(mut out, x + 8, h, tick) {
+        drip(mut out, x + 8, h, tick, 5, 8, fresh)
+    }
     out.push("\x1b[0m")
+}
+
+// A short sheet of blood under the wound, one trip down the right edge, then the single drop returns.
+priv fn slide(mut out: str, x: u64, h: u64, tick: u64) -> bool {
+    let origin: u64 = 7
+    if h <= origin + 4 { return false }
+    let travel = h - origin
+    let span = travel * 2
+    if (tick / span) % 2 != 0 { return false }
+    let t = tick % span
+    if t >= travel { return false }
+    let head = origin + t
+    let i: u64 = 0
+    while i < 7 {
+        if head < i { break }
+        let y = head - i
+        if y >= origin && y < h {
+            if i == 0 {
+                out.push("\x1b[${y};${x}H\x1b[0;48;2;20;9;15;38;2;242;37;64m█\x1b[38;2;148;9;33m▄")
+            } else if i < 3 {
+                out.push("\x1b[${y};${x}H\x1b[0;48;2;20;9;15;38;2;185;13;41m█\x1b[38;2;120;10;24m▄")
+            } else if i < 5 {
+                out.push("\x1b[${y};${x}H\x1b[0;48;2;20;9;15;38;2;148;9;33m▄\x1b[38;2;90;8;18m▀")
+            } else {
+                out.push("\x1b[${y};${x}H\x1b[0;48;2;20;9;15;38;2;110;10;22m▀ ")
+            }
+        }
+        i += 1
+    }
+    true
 }
 
 priv fn bar(mut out: str, y: u64, w: u64, style: str, text: str) {
@@ -266,14 +299,18 @@ priv fn paint(feed: Feed, w: u64, h: u64, stalled: bool, theme: Theme, mut scrol
 /// through pkg/terminal: Win32 console modes on Windows, termios on Linux.
 priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let path = std.sys.Env.var_non_empty("QWATCH_FILE") ?? "tokens.live"
-    // Wheel reports arrive only after the host asks for SGR mouse tracking.
-    let opts = terminal.HostOptions { mouse: true, kitty: false, probes: false, inline: 0 }
+    // Host mouse mode is 1003, which reports every pointer move. On Windows that
+    // wakes a full repaint per move, so the drips race and the console chases the pointer.
+    // 1000 is buttons and the wheel only.
+    let opts = terminal.HostOptions { mouse: false, kitty: false, probes: false, inline: 0 }
     let host = terminal.Host.open_options(opts)
     if !host.is_tty() || host.status() != 0 {
         let _ = host.close()
         return 1
     }
+    let _ = host.write("\x1b[?1000h\x1b[?1006h")
     let code = watch(mut host, path)
+    let _ = host.write("\x1b[?1006l\x1b[?1000l")
     let closed = host.close()
     if code != 0 { return code }
     if closed != 0 { 1 } else { 0 }
@@ -356,6 +393,15 @@ priv fn steer(buf: [u8; 256], count: u64, mut border: bool, mut warm: bool, mut 
             let kind = buf[i]
             if kind == 91 || kind == 79 {
                 i += 1
+                // X10 mouse is ESC [ M and three raw bytes. Those bytes are not keys.
+                if kind == 91 && i < count && buf[i] == 77 {
+                    i += 1
+                    let skip: u64 = 0
+                    while skip < 3 && i < count {
+                        i += 1
+                        skip += 1
+                    }
+                } else {
                 let mouse = false
                 if kind == 91 && i < count && buf[i] == 60 {
                     mouse = true
@@ -404,6 +450,7 @@ priv fn steer(buf: [u8; 256], count: u64, mut border: bool, mut warm: bool, mut 
                     } else {
                         break
                     }
+                }
                 }
             }
         } else if c == 3 || c == 113 || c == 81 {
