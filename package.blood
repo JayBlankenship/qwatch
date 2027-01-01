@@ -1,0 +1,1 @@
+Package { name: "qwatch", src: "src", entry: "qwatch.main", ffi: Ffi {} }

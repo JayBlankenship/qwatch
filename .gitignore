@@ -1,0 +1,7 @@
+*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/package.blood
+!/src/
+!/src/*.blood

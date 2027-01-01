@@ -1,0 +1,175 @@
+
+namespace qwatch
+
+
+priv fn read(name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text_os(std.path.OsPath.from_str(name)) catch {
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
+    }
+}
+
+priv fn wrap(text: str, width: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    for line in text.lines() {
+        if line.is_empty() { rows.push("") }
+        let start: u64 = 0
+        while start < line.len() {
+            let end = std.num.min(start + width, line.len())
+            rows.push(line[start..end].clone())
+            start = end
+        }
+    }
+    rows
+}
+
+priv fn bar(mut out: str, y: u64, w: u64, style: str, text: str) {
+    let end = std.num.min(w, text.len())
+    out.push("\x1b[${y};1H\x1b[${style}m\x1b[K")
+    if style == "0" { syntax(mut out, text[0..end]) } else { out.push(text[0..end]) }
+    out.push("\x1b[0m")
+}
+
+priv fn paint(snap: str, w: u64, h: u64, stalled: bool) -> str {
+    let out = ""
+    if w < 24 || h < 7 { return "\x1b[H\x1b[JResize to 24x7" }
+    let sections = snap.split("\n\nOUTPUT\n")
+    if sections.len() < 2 { return "\x1b[H\x1b[JWaiting for Qwen..." }
+    let top = sections[0].split("\n\nINPUT\n")
+    if top.len() < 2 { return "\x1b[H\x1b[JWaiting for Qwen..." }
+    let head = top[0].split("\n\n")
+    if head.len() < 2 { return "" }
+    let rates = head[1].split("\n")
+    if rates.len() < 2 { return "" }
+    let left = wrap(top[1], w)
+    let right = wrap(sections[1], w)
+    let a = std.num.min(left.len(), (h - 4) / 3)
+    let b = h - 4 - a
+    bar(mut out, 1, w, "1;97;44", head[0])
+    bar(mut out, 2, w, "1;30;46", rates[0])
+    let first = left.len() - a
+    for i in 0..a {
+        bar(mut out, 3+i, w, "0", left[first+i])
+    }
+    bar(mut out, 3+a, w, "1;30;42", rates[1])
+    let start = if right.len() > b { right.len() - b } else { 0 }
+    for i in 0..b {
+        let line = if start+i < right.len() { right[start+i].clone() } else { "" }
+        bar(mut out, 4+a+i, w, "0", line)
+    }
+    let label = if stalled { "NO UPDATE FOR 10s" } else { "LIVE" }
+    bar(mut out, h, w, "1;97;44", "QWATCH   $label    Q / Ctrl+C to exit")
+    out
+}
+
+priv fn run() -> u8 needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
+    let path = std.sys.Env.var_non_empty("QWATCH_FILE") ?? "tokens.live"
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    if std.os.term_exit_enter_raw(0, 1) != 0 { return 1 }
+    defer { let _ = std.os.term_exit_finish_for(1, 1) }
+    if std.os.term_exit_step_for(1, 1, b"\x1b[?1049h\x1b[?25l", b"\x1b[0m\x1b[?25h\x1b[?1049l") != 0 { return 1 }
+    let events: Vec<std.sys.PollEvent> = []
+    let input = std.bytes.Bytes.new()
+    let last = ""
+    let idle: u64 = 0
+    let width: u64 = 0
+    let height: u64 = 0
+    loop {
+        let fd = std.os.from_raw(1)
+        let size = try std.sys.Tty.winsize(fd)
+        let _ = std.os.into_raw(move fd)
+        let ws = size?
+        let snap = clean(read(path))
+        if last == snap { idle += 1 } else { idle = 0 }
+        if idle == 0 || idle == 40 || ws.cols.to_u64() != width || ws.rows.to_u64() != height {
+            width = ws.cols.to_u64()
+            height = ws.rows.to_u64()
+            std.sys.Stdio.write_out(paint(snap,width,height,idle >= 40))?
+            last = snap.clone()
+        }
+        if std.sys.Poll.wait(mut poll, mut events, .Some(250000000))? > 0 {
+            input.clear()
+            if std.sys.Stdio.read_in_max(mut input, 1024)? == 0 { return 0 }
+            for c in input.view_of() {
+                if c == 3 || c == 113 || c == 81 { return 0 }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+    run() catch { std.sys.IoError { .. } => return 1 }
+}
+
+// Snapshots are untrusted. Only the renderer may emit terminal controls.
+priv fn clean(s: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c < 32 && c != 10) || c >= 127 {
+            if i > start { out.push(s[start..i]) }
+            out.push(" ")
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+priv fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+priv fn letter(c: u8) -> bool {
+    c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+priv fn syntax(mut out: str, text: str) {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let start = i
+        let c = text.byte(i)
+        i += 1
+        let style = ""
+        if c == 47 && i < n && text.byte(i) == 47 {
+            style = "90"
+            i = n
+        } else if c == 34 || c == 39 || c == 96 {
+            style = "92"
+            while i < n {
+                let next = text.byte(i)
+                i += 1
+                if next == c { break }
+                if next == 92 && i < n { i += 1 }
+            }
+        } else if digit(c) {
+            style = "93"
+            while i < n && (digit(text.byte(i)) || text.byte(i) == 46) { i += 1 }
+        } else if letter(c) {
+            while i < n && (letter(text.byte(i)) || digit(text.byte(i))) { i += 1 }
+            style = tint(text[start..i])
+            if style == "" && i < n && text.byte(i) == 40 { style = "94" }
+        }
+        if style != "" { out.push("\x1b[${style}m") }
+        out.push(text[start..i])
+        if style != "" { out.push("\x1b[0m") }
+    }
+}
+
+priv fn tint(word: str) -> str {
+    if word == "pub" || word == "fn" { return "1;95" }
+    if word == "let" || word == "mut" || word == "const" || word == "static" { return "1;95" }
+    if word == "struct" || word == "enum" || word == "trait" || word == "impl" || word == "type" { return "1;95" }
+    if word == "interface" || word == "class" || word == "extends" || word == "implements" || word == "namespace" { return "1;95" }
+    if word == "if" || word == "else" || word == "while" || word == "for" || word == "loop" || word == "match" { return "1;95" }
+    if word == "return" || word == "break" || word == "continue" || word == "yield" || word == "await" || word == "async" { return "1;95" }
+    if word == "import" || word == "export" || word == "from" || word == "as" || word == "use" || word == "mod" { return "1;95" }
+    if word == "new" || word == "delete" || word == "typeof" || word == "instanceof" || word == "in" || word == "of" { return "1;95" }
+    if word == "try" || word == "catch" || word == "finally" || word == "throw" || word == "switch" || word == "case" { return "1;95" }
+    if word == "default" || word == "do" || word == "goto" || word == "defer" || word == "priv" || word == "needs" { return "1;95" }
+    if word == "int" || word == "i32" || word == "i64" || word == "u32" || word == "u64" || word == "f32" || word == "f64" { return "96" }
+    if word == "str" || word == "string" || word == "bool" || word == "boolean" || word == "number" || word == "u8" || word == "Vec" { return "96" }
+    if word == "true" || word == "false" || word == "null" || word == "undefined" { return "93" }
+    ""
+}
